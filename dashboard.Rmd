@@ -1,0 +1,235 @@
+---
+title: "Life Expectancy and Philippine Health Prices"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: rows
+    vertical_layout: fill
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+# knit report.Rmd first. The report saves the model results this dashboard reads.
+library(flexdashboard)
+library(tidyverse)
+library(plotly)
+library(DT)
+library(forecast)
+library(knitr)
+
+d1  <- read_csv("data/processed/analysis_data.csv", show_col_types = FALSE) |>
+  mutate(income = factor(income, levels = c("Low income", "Lower middle income",
+                                            "Upper middle income", "High income")))
+d3  <- read_csv("data/processed/cpi_health_ts.csv", show_col_types = FALSE)
+res <- readRDS("data/processed/results/model_results.rds")
+
+le_inc  <- d1 |> group_by(income) |> summarise(m = median(life_exp))
+fc_last <- last(res$fc_tbl$forecast)
+fc_rise <- (fc_last / last(d3$cpi_health) - 1) * 100
+theme_set(theme_minimal(base_size = 12))
+```
+
+Overview
+=====================================
+
+Row {data-height=170}
+-------------------------------------
+
+### Life expectancy gap, high vs low income
+
+```{r}
+valueBox(paste(round(le_inc$m[4] - le_inc$m[1], 1), "years"),
+         icon = "fa-heartbeat", color = "danger")
+```
+
+### Extra years where DTP3 coverage meets 90%
+
+```{r}
+d19 <- filter(d1, year == 2019)
+imm_gap <- mean(d19$life_exp[d19$dtp3_immun_pct >= 90]) - mean(d19$life_exp[d19$dtp3_immun_pct < 90])
+valueBox(paste("+", round(imm_gap, 1), "years"), icon = "fa-syringe", color = "success")
+```
+
+### Accuracy of the high/low life expectancy model
+
+```{r}
+valueBox(paste0(round(res$metrics$test_set[1] * 100, 1), "%"), icon = "fa-check", color = "primary")
+```
+
+### Philippine Health CPI rise by `r last(res$fc_tbl$month)`
+
+```{r}
+valueBox(paste0("+", round(fc_rise, 1), "%"), icon = "fa-peso-sign", color = "warning")
+```
+
+Row
+-------------------------------------
+
+### The problem
+
+**Problem.** Low-income countries have a median life expectancy of `r round(le_inc$m[1], 1)` years, against `r round(le_inc$m[4], 1)` years in high-income countries. The Department of Health (DOH) needs to know which health-system factors link to longer lives, and how fast Philippine health prices will rise.
+
+**Key findings**
+
+- Health spending, immunization, fertility and region explain `r round(summary(res$m_final)$adj.r.squared * 100)`% of the variation in life expectancy.
+- After adjusting for health spending, the income gap falls from `r round(diff(range(res$ancova_tbl$raw_mean)), 1)` to `r round(diff(range(res$ancova_tbl$adjusted_mean)), 1)` years.
+- The Philippine Health CPI will reach about `r round(fc_last, 1)` by `r last(res$fc_tbl$month)`.
+
+**Recommendations**
+
+1. Protect health spending.
+2. Push DTP3 coverage above 90% in every province.
+3. Fund family planning programs.
+4. Budget for health prices `r round(fc_rise, 1)`% higher next year.
+
+### Data sources
+
+| ID | Dataset | Source |
+|---|---|---|
+| D1 | Life expectancy, GDP, health spending, fertility, water, urbanization, 193 countries, 2015-2019 | World Bank WDI |
+| D2 | Doctors per 10,000 and DTP3 immunization coverage | WHO Global Health Observatory |
+| D3 | Monthly Health CPI, Philippines, Jan 2018 to `r format(max(d3$date), "%b %Y")` | Philippine Statistics Authority |
+| D4 | Same indicators as D1, 2010-2014 (validation) | World Bank WDI |
+
+Explore
+=====================================
+
+Row
+-------------------------------------
+
+### Health spending vs life expectancy (hover for country)
+
+```{r}
+p1 <- ggplot(d1 |> filter(year == 2019),
+             aes(health_exp_pc, life_exp, colour = income, text = country)) +
+  geom_point(alpha = 0.7) +
+  scale_x_log10(labels = scales::dollar) +
+  labs(x = "Health spending per person (US$, log scale)", y = "Life expectancy (years)",
+       colour = "Income group")
+ggplotly(p1, tooltip = c("text", "x", "y"))
+```
+
+### Life expectancy by region
+
+```{r}
+p2 <- ggplot(d1 |> filter(year == 2019),
+             aes(reorder(region, life_exp, median), life_exp, text = country)) +
+  geom_boxplot(fill = "#A6CEE3") +
+  coord_flip() +
+  labs(x = NULL, y = "Life expectancy (years)")
+ggplotly(p2)
+```
+
+Row
+-------------------------------------
+
+### Country data, 2015-2019 (search, sort or filter)
+
+```{r}
+d1 |>
+  select(country, year, region, income, life_exp, health_exp_pc, doctors_per10k,
+         dtp3_immun_pct, fertility) |>
+  mutate(across(where(is.numeric) & !year, ~ round(.x, 1))) |>
+  datatable(rownames = FALSE,
+            colnames = c("Country", "Year", "Region", "Income", "Life exp. (yrs)",
+                         "Health spending (US$)", "Doctors /10k", "DTP3 (%)", "Fertility"),
+            options = list(pageLength = 10, scrollY = "300px"))
+```
+
+Models
+=====================================
+
+Row
+-------------------------------------
+
+### What drives life expectancy (linear regression)
+
+```{r}
+cf <- coef(res$m_final)
+```
+
+The model explains **`r round(summary(res$m_final)$adj.r.squared * 100)`%** of the variation in life expectancy. On countries the model never saw, predictions miss by **`r round(res$perf$MAE[2], 1)` years** on average.
+
+Holding the other factors constant:
+
+- Doubling health spending per person links to **`r round(cf["log_health_exp"] * log(2), 2)` more years**.
+- A 10-point rise in DTP3 coverage links to **`r round(cf["dtp3_immun_pct"] * 10, 2)` more years**.
+- One more birth per woman links to **`r round(abs(cf["fertility"]), 2)` fewer years**.
+- Ten more doctors per 10,000 people link to **`r round(cf["doctors_per10k"] * 10, 2)` more years** (weak effect).
+
+### Most important predictors (odds ratios, logistic model)
+
+```{r}
+res$or_tbl |>
+  filter(term != "(Intercept)") |>
+  mutate(term = recode(term, log_health_exp = "Health spending (log)",
+                       doctors_per10k = "Doctors per 10,000",
+                       dtp3_immun_pct = "DTP3 coverage (%)", fertility = "Fertility")) |>
+  ggplot(aes(OR, reorder(term, OR))) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_errorbarh(aes(xmin = `2.5 %`, xmax = `97.5 %`), height = 0.2) +
+  geom_point(size = 3, colour = "#1F78B4") +
+  scale_x_log10() +
+  labs(x = "Odds ratio (log scale). Right of 1 = higher odds of high life expectancy", y = NULL)
+```
+
+Row
+-------------------------------------
+
+### Confusion matrix, test set (threshold 0.5)
+
+```{r}
+cmat <- as.data.frame.matrix(res$cm)
+tibble(` ` = c("Predicted low", "Predicted high"),
+       `Actual low` = cmat[, "0"], `Actual high` = cmat[, "1"]) |>
+  kable()
+```
+
+The model labels **`r round(res$metrics$test_set[1] * 100, 1)`%** of country-years correctly (AUC = `r round(res$auc, 3)`). It made **`r res$cm["1", "0"]` false positives**, the costlier error for the DOH, since a missed low-life-expectancy country loses support.
+
+### Classification performance
+
+```{r}
+res$metrics |>
+  mutate(across(where(is.numeric), ~ paste0(round(.x * 100, 1), "%"))) |>
+  rename(Metric = metric, `Test set` = test_set, `D4 (2010-2014)` = D4_2010_2014) |>
+  kable()
+```
+
+Forecast
+=====================================
+
+Row {data-height=600}
+-------------------------------------
+
+### Philippine Health CPI, 12-month forecast (`r res$best_name`, 80% and 95% intervals)
+
+```{r}
+hist_df <- tibble(date = d3$date, value = d3$cpi_health)
+fc_df <- res$fc_tbl |> mutate(date = seq(max(d3$date) + months(1), by = "month", length.out = 12))
+plot_ly() |>
+  add_ribbons(data = fc_df, x = ~date, ymin = ~lo95, ymax = ~hi95, name = "95% interval",
+              fillcolor = "rgba(31,120,180,0.15)", line = list(width = 0)) |>
+  add_ribbons(data = fc_df, x = ~date, ymin = ~lo80, ymax = ~hi80, name = "80% interval",
+              fillcolor = "rgba(31,120,180,0.30)", line = list(width = 0)) |>
+  add_lines(data = hist_df, x = ~date, y = ~value, name = "Actual", line = list(color = "#E31A1C")) |>
+  add_lines(data = fc_df, x = ~date, y = ~forecast, name = "Forecast", line = list(color = "#1F78B4")) |>
+  layout(xaxis = list(title = "Month"), yaxis = list(title = "Health CPI (2018 = 100)"))
+```
+
+Row
+-------------------------------------
+
+### Forecast table
+
+```{r}
+res$fc_tbl |>
+  kable(digits = 1, col.names = c("Month", "Forecast", "Low 80%", "High 80%", "Low 95%", "High 95%"))
+```
+
+### What this means for the DOH
+
+Health prices will rise about **`r round(fc_rise, 1)`%** by `r last(res$fc_tbl$month)`. A health program costing PHP 100 million today will cost about **PHP `r round(100 * fc_last / last(d3$cpi_health), 1)` million** at forecast prices.
+
+The 95% interval ends between `r round(last(res$fc_tbl$lo95), 1)` and `r round(last(res$fc_tbl$hi95), 1)`. Budget toward the upper bound, **PHP `r round(100 * last(res$fc_tbl$hi95) / last(d3$cpi_health), 1)` million**, because the model leaves some pattern in the residuals and the real band is likely wider.
+
+The best model on the last 12 months was **`r res$best_name`**, with a mean error of `r round(res$acc$MAPE[res$acc$model == res$best_name], 2)`%.

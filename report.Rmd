@@ -1,0 +1,911 @@
+---
+title: "Industry Analytics & Predictive Dashboard: What Drives Life Expectancy, and Where Are Philippine Health Prices Heading?"
+author: "Yuan Gabriel Cano, Lorane Ann R. Alvarez, Mhike Ic Dela Cruz, Rossel Garlit"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+library(tidyverse)   # dplyr, ggplot2, tidyr, readr
+library(janitor)     # clean_names()
+library(knitr)       # kable() tables
+library(car)         # leveneTest(), vif(), Anova()
+library(lmtest)      # bptest()
+library(effectsize)  # cohens_d(), eta_squared()
+library(emmeans)     # adjusted means, Part G
+library(caret)       # confusionMatrix()
+library(pROC)        # ROC curve, AUC
+library(forecast)    # ets(), auto.arima(), accuracy()
+set.seed(2027)
+
+theme_set(theme_minimal(base_size = 12))
+src_wb  <- "Source: World Bank WDI; WHO Global Health Observatory"
+src_psa <- "Source: Philippine Statistics Authority, OpenSTAT"
+```
+
+```{r load-data}
+# cleaned files from scripts/01_cleaning.R
+d1  <- read_csv("data/processed/analysis_data.csv", show_col_types = FALSE) |>
+  mutate(region = factor(region),
+         income = factor(income, levels = c("Low income", "Lower middle income",
+                                            "Upper middle income", "High income")))
+d4  <- read_csv("data/processed/validation_data.csv", show_col_types = FALSE) |>
+  mutate(region = factor(region), income = factor(income, levels = levels(d1$income)))
+d3  <- read_csv("data/processed/cpi_health_ts.csv", show_col_types = FALSE)
+cleaning_log  <- read_csv("data/processed/cleaning_log.csv",  show_col_types = FALSE)
+outlier_table <- read_csv("data/processed/outlier_table.csv", show_col_types = FALSE)
+inventory     <- read_csv("data/data_inventory.csv",          show_col_types = FALSE)
+le_inc <- d1 |> group_by(income) |> summarise(m = median(life_exp))
+```
+
+# Executive Summary
+
+Low-income countries have a median life expectancy of `r round(le_inc$m[1], 1)` years. High-income countries reach `r round(le_inc$m[4], 1)` years. This report tells the Philippine Department of Health (DOH) which health-system factors link to longer lives, and forecasts Philippine health prices for the next 12 months.
+
+We used five datasets from three organizations. World Bank indicators for 2015 to 2019 (D1) give life expectancy, income, health spending, fertility, water access and urbanization for 193 countries. WHO data (D2) add doctors per 10,000 people and DTP3 immunization coverage. The PSA monthly Health Consumer Price Index (D3) tracks Philippine health prices from January 2018 to November 2026. The same World Bank indicators for 2010 to 2014 (D4) test whether our models hold in an earlier period.
+
+Countries meeting the WHO 90% immunization target live about 7.3 years longer on average. Health spending, immunization, fertility and region explain 81% of the variation in life expectancy, and the model predicts unseen countries within 2.2 years on average. A second model sorts countries into high and low life expectancy with 90% accuracy. After adjusting for health spending, the life expectancy gap between high-income and low-income countries falls from 17.7 to 5.3 years. The Philippine Health CPI rose 37% since January 2018 and will reach about 139.2 by November 2027, a further 3.1% rise.
+
+We recommend four actions. Protect health spending. Push DTP3 coverage above 90% in every province. Fund family planning programs. Budget for health prices 3 to 4% higher by November 2027.
+
+# Introduction
+
+**Problem statement.** Low-income countries have a median life expectancy of `r round(le_inc$m[1], 1)` years, against `r round(le_inc$m[4], 1)` years in high-income countries. The DOH needs to know which health-system factors link to longer lives, so the department sets the right priorities. The DOH also needs a forecast of Philippine health prices to plan budgets for medicines and services.
+
+**Decision-maker.** Department of Health (DOH), Health Policy Development and Planning Bureau.
+
+**Research questions.**
+
+1. Does life expectancy differ across income groups and world regions?
+2. Which factors (GDP per capita, health spending, doctors, immunization, basic water, urbanization) best predict a country's life expectancy?
+3. Can we classify whether a country has above-median life expectancy from its health-system indicators?
+4. Do income-group differences in life expectancy remain after controlling for health spending?
+5. How will the Philippine Health CPI move over the next 12 months?
+
+# Data
+
+## Data inventory
+
+```{r data-inventory}
+inventory |>
+  select(id, name, publisher, rows, cols, unit_of_observation, join_key, role) |>
+  kable(caption = "Table 1. Datasets used (full URLs and licenses in data/data_inventory.csv)")
+```
+
+## Data dictionary
+
+```{r data-dictionary}
+tribble(
+  ~variable,        ~type,       ~unit,                         ~description,                                   ~source,
+  "country",        "text",      "-",                           "Country name",                                 "D1/D4 World Bank",
+  "iso3c",          "text",      "-",                           "3-letter country code (join key)",             "D1/D4 World Bank",
+  "year",           "integer",   "year",                        "Year of observation (join key)",               "D1/D4 World Bank",
+  "region",         "factor",    "7 levels",                    "World Bank region",                            "D1/D4 World Bank",
+  "income",         "factor",    "4 levels",                    "World Bank income group",                      "D1/D4 World Bank",
+  "life_exp",       "numeric",   "years",                       "Life expectancy at birth",                     "D1/D4 World Bank",
+  "gdp_pc",         "numeric",   "constant 2021 intl $ (PPP)",  "GDP per person",                               "D1/D4 World Bank",
+  "health_exp_pc",  "numeric",   "current US$",                 "Current health expenditure per person",        "D1/D4 World Bank",
+  "urban_pct",      "numeric",   "%",                           "Share of population living in urban areas",    "D1/D4 World Bank",
+  "basic_water",    "numeric",   "%",                           "Share with at least basic drinking water",     "D1/D4 World Bank",
+  "fertility",      "numeric",   "births per woman",            "Total fertility rate",                         "D1/D4 World Bank",
+  "doctors_per10k", "numeric",   "per 10,000 people",           "Medical doctors density",                      "D2 WHO GHO",
+  "dtp3_immun_pct", "numeric",   "%",                           "DTP3 immunization coverage, 1-year-olds",      "D2 WHO GHO",
+  "high_life_exp",  "binary",    "0/1",                         "1 if life expectancy > D1 median",             "Derived",
+  "cpi_health",     "numeric",   "index, 2018 = 100",           "Philippine CPI, 06 Health, monthly",           "D3 PSA"
+) |>
+  kable(caption = "Table 2. Data dictionary")
+```
+
+## How the datasets were joined
+
+D1 (World Bank) and D2 (WHO) were joined with `left_join()` on **country code + year** (`iso3c` + `year`). The row count stayed the same after the join (`r nrow(d1)` rows in the final table), which confirms the key is unique. The territories that WHO does not report on (for example Aruba, Guam, Hong Kong) were listed with `anti_join()` and removed. D4 went through exactly the same steps. D3 is a separate monthly series and is not joined.
+
+# Part A. Data Cleaning
+
+All cleaning is done in `scripts/01_cleaning.R`. The results are summarised here.
+
+## Structure of each raw dataset
+
+```{r raw-structure}
+raw_files <- c("D1 World Bank 2015-2019" = "data/raw/d1_worldbank_2015_2019.csv",
+               "D2 WHO doctors"          = "data/raw/d2_who_doctors.csv",
+               "D2 WHO immunization"     = "data/raw/d2_who_immunization.csv",
+               "D3 PSA Health CPI"       = "data/raw/d3_psa_cpi_health.csv",
+               "D4 World Bank 2010-2014" = "data/raw/d4_worldbank_2010_2014.csv")
+map_dfr(names(raw_files), function(n) {
+  df <- read_csv(raw_files[[n]], show_col_types = FALSE) |> clean_names()
+  tibble(dataset = n, rows = nrow(df), columns = ncol(df),
+         numeric = sum(sapply(df, is.numeric)), text = sum(sapply(df, is.character)),
+         other = ncol(df) - sum(sapply(df, is.numeric)) - sum(sapply(df, is.character)),
+         variables = paste(names(df), collapse = ", "))
+}) |>
+  kable(caption = "Table 3a. Structure of each raw dataset (summary of glimpse() output)")
+```
+
+## Cleaning log
+
+```{r cleaning-log}
+cleaning_log |>
+  kable(caption = "Table 3. Cleaning log: every step, rows before and after, and why")
+```
+
+## Missing values
+
+```{r missing-values}
+raw_d1 <- read_csv("data/raw/d1_worldbank_2015_2019.csv", show_col_types = FALSE) |>
+  clean_names() |>
+  filter(!is.na(region), region != "Aggregates")
+tibble(variable = names(raw_d1), na_count = colSums(is.na(raw_d1))) |>
+  filter(variable %in% c("life_exp", "gdp_pc", "health_exp_pc", "urban_pct",
+                         "basic_water", "fertility")) |>
+  kable(caption = "Table 4. Missing values in D1 before cleaning (countries only)")
+```
+
+| Variable | Strategy | Why |
+|---|---|---|
+| life_exp | Remove row | Life expectancy is the outcome, so we never fill it in. |
+| gdp_pc, health_exp_pc, basic_water | Median of the same income group | These variables are skewed, so the median is safer than the mean, and countries in the same income group are similar. |
+| doctors_per10k, dtp3_immun_pct | Same country's nearest year, then income-group median | WHO reports these every few years and they change slowly. |
+
+After cleaning, the analysis table has **`r nrow(d1)` rows**, **`r n_distinct(d1$iso3c)` countries** and **`r sum(is.na(d1))` missing values**.
+
+## Outliers (IQR rule)
+
+```{r outliers}
+outlier_table |>
+  kable(caption = "Table 5. Values outside Q1 - 1.5*IQR or Q3 + 1.5*IQR in D1")
+```
+
+Outliers were **kept**: they are real countries (for example, high-income countries really do spend far more on health), not data-entry errors. The strong skew in GDP and health spending is handled with a log transform in the regression (Part D).
+
+# Part B. Exploratory Data Analysis
+
+## Descriptive statistics
+
+```{r desc-overall}
+num_vars <- c("life_exp", "gdp_pc", "health_exp_pc", "urban_pct", "basic_water",
+              "fertility", "doctors_per10k", "dtp3_immun_pct")
+
+d1 |>
+  pivot_longer(all_of(num_vars), names_to = "variable") |>
+  group_by(variable) |>
+  summarise(n = n(), mean = mean(value), median = median(value), sd = sd(value),
+            min = min(value), max = max(value)) |>
+  kable(digits = 2, caption = "Table 6. Descriptive statistics, all countries 2015-2019")
+```
+
+```{r desc-by-income}
+d1 |>
+  pivot_longer(all_of(num_vars), names_to = "variable") |>
+  group_by(variable, income) |>
+  summarise(n = n(), mean = mean(value), median = median(value), sd = sd(value),
+            min = min(value), max = max(value), .groups = "drop") |>
+  kable(digits = 2, caption = "Table 7. Descriptive statistics of all numeric variables by income group")
+```
+
+## Charts
+
+```{r eda-histogram, fig.cap="Figure 1. Distribution of life expectancy"}
+ggplot(d1, aes(life_exp)) +
+  geom_histogram(binwidth = 2, fill = "#2C7FB8", colour = "white") +
+  geom_vline(xintercept = median(d1$life_exp), linetype = "dashed") +
+  labs(title = "Life expectancy across countries, 2015-2019",
+       subtitle = "Dashed line = median (our cut-off for 'high' life expectancy)",
+       x = "Life expectancy at birth (years)", y = "Number of country-years",
+       caption = src_wb)
+```
+
+```{r eda-boxplot, fig.cap="Figure 2. Life expectancy by region"}
+ggplot(d1, aes(x = reorder(region, life_exp, median), y = life_exp)) +
+  geom_boxplot(fill = "#A6CEE3") +
+  coord_flip() +
+  labs(title = "Life expectancy by world region",
+       x = NULL, y = "Life expectancy at birth (years)", caption = src_wb)
+```
+
+```{r eda-scatter, fig.cap="Figure 3. Health spending vs life expectancy"}
+ggplot(d1, aes(health_exp_pc, life_exp, colour = income)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(aes(group = 1), method = "lm", formula = y ~ log(x), colour = "black") +
+  scale_x_log10(labels = scales::dollar) +
+  labs(title = "Countries that spend more on health live longer",
+       x = "Health spending per person (US$, log scale)",
+       y = "Life expectancy at birth (years)", colour = "Income group",
+       caption = src_wb)
+```
+
+```{r eda-bar, fig.cap="Figure 4. Share of countries with high life expectancy by income group"}
+d1 |>
+  group_by(income) |>
+  summarise(pct_high = mean(high_life_exp) * 100) |>
+  ggplot(aes(income, pct_high)) +
+  geom_col(fill = "#1F78B4") +
+  geom_text(aes(label = paste0(round(pct_high), "%")), vjust = -0.4) +
+  labs(title = "Share of country-years with above-median life expectancy",
+       x = "Income group", y = "Above-median life expectancy (%)", caption = src_wb)
+```
+
+```{r eda-line, fig.cap="Figure 5. Philippine Health CPI, monthly"}
+ggplot(d3, aes(date, cpi_health)) +
+  geom_line(colour = "#E31A1C", linewidth = 1) +
+  labs(title = "Philippine Health CPI keeps rising",
+       x = "Month", y = "Health CPI (2018 = 100)", caption = src_psa)
+```
+
+```{r eda-heatmap, fig.cap="Figure 6. Correlation heatmap", fig.height=6}
+cor_mat <- cor(d1[, num_vars])
+as.data.frame(as.table(cor_mat)) |>
+  ggplot(aes(Var1, Var2, fill = Freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = round(Freq, 2)), size = 3) +
+  scale_fill_gradient2(low = "#D7301F", mid = "white", high = "#2B8CBE",
+                       limits = c(-1, 1), name = "r") +
+  labs(title = "How the numeric variables move together",
+       x = NULL, y = NULL, caption = src_wb) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r eda-base-r, fig.cap="Figure 7. Health spending per person (base R)"}
+hist(d1$health_exp_pc, breaks = 40, col = "grey70",
+     main = "Health spending per person is strongly right-skewed",
+     xlab = "Health spending per person (US$)", ylab = "Number of country-years",
+     sub = "Source: World Bank WDI")
+```
+
+## Insights
+
+```{r insight-numbers}
+gap <- d1 |> group_by(income) |> summarise(m = median(life_exp))
+tibble(
+  fact = c("Median life expectancy, low income (years)",
+           "Median life expectancy, high income (years)",
+           "Gap high vs low income (years)",
+           "Correlation: life_exp vs log(health spending)",
+           "Correlation: life_exp vs fertility",
+           "Health CPI change Jan 2018 to latest (%)"),
+  value = c(gap$m[1], gap$m[4], gap$m[4] - gap$m[1],
+            cor(d1$life_exp, log(d1$health_exp_pc)),
+            cor(d1$life_exp, d1$fertility),
+            (last(d3$cpi_health) / first(d3$cpi_health) - 1) * 100)
+) |>
+  kable(digits = 2, caption = "Table 8. Key numbers for the insights")
+pct_hi <- d1 |> group_by(income) |> summarise(p = mean(high_life_exp) * 100)
+r_all  <- cor(d1[, num_vars])[1, ]
+```
+
+Income splits life expectancy. Low-income countries have a median of `r round(gap$m[1], 1)` years and high-income countries `r round(gap$m[4], 1)` years, a gap of `r round(gap$m[4] - gap$m[1], 1)` years (Table 8).
+
+Long lives cluster in rich countries. Only `r round(pct_hi$p[1])`% of low-income country-years reach above-median life expectancy, against `r round(pct_hi$p[4])`% of high-income country-years (Figure 4).
+
+Health spending moves with life expectancy. The correlation between log health spending and life expectancy is `r round(cor(d1$life_exp, log(d1$health_exp_pc)), 2)` (Figure 3).
+
+Fertility shows the strongest negative link with life expectancy (r = `r round(r_all["fertility"], 2)`). Basic water access shows the strongest positive link among the raw variables (r = `r round(r_all["basic_water"], 2)`, Figure 6).
+
+Philippine health prices rose `r round((last(d3$cpi_health) / first(d3$cpi_health) - 1) * 100, 1)`% from January 2018 to `r format(max(d3$date), "%B %Y")`. The yearly average climbed every year (Figure 5).
+
+# Part C. Hypothesis Testing
+
+To keep observations independent, all three tests use **one year only (2019)**, so each country appears once (n = `r nrow(filter(d1, year == 2019))` countries).
+
+```{r tests-setup}
+d19 <- d1 |>
+  filter(year == 2019) |>
+  mutate(immun_target = factor(if_else(dtp3_immun_pct >= 90, "Meets 90% target", "Below target")),
+         high_le      = factor(high_life_exp, labels = c("Low", "High")))
+decide <- function(p) if (p < 0.05) "**Reject H0**" else "**Fail to reject H0**"
+sgn    <- function(x, d = 2) paste(if (x < 0) "-" else "+", format(round(abs(x), d), nsmall = d))
+fmt_p  <- function(p) format.pval(p, digits = 3, eps = 0.001)
+```
+
+## Test 1. Two groups: immunization target and life expectancy
+
+**Step 1. Hypotheses.**
+H₀: mean life expectancy is the same in countries that meet the WHO 90% DTP3 immunization target and countries below it ($\mu_{meets} = \mu_{below}$).
+H₁: the means differ ($\mu_{meets} \neq \mu_{below}$).
+
+**Step 2. Test chosen.** Welch two-sample t-test: one numeric outcome, two independent groups, and it does not assume equal variances.
+
+**Step 3. Assumption checks.**
+
+```{r t-assumptions, fig.cap="Figure 8. Q-Q plots of life expectancy by immunization group", fig.height=4}
+sw_t <- d19 |> group_by(immun_target) |>
+  summarise(n = n(), shapiro_W = shapiro.test(life_exp)$statistic,
+            shapiro_p = shapiro.test(life_exp)$p.value)
+kable(sw_t, digits = 3, caption = "Table 9. Shapiro-Wilk normality test per group")
+
+ggplot(d19, aes(sample = life_exp)) + stat_qq() + stat_qq_line() +
+  facet_wrap(~ immun_target) +
+  labs(title = "Normal Q-Q plots", x = "Theoretical quantiles", y = "Life expectancy (years)",
+       caption = src_wb)
+```
+
+```{r t-test}
+t_res  <- t.test(life_exp ~ immun_target, data = d19)        # Welch t-test is the default
+w_res  <- wilcox.test(life_exp ~ immun_target, data = d19)   # backup test in case normality fails
+d_res  <- cohens_d(life_exp ~ immun_target, data = d19, pooled_sd = FALSE)
+normal_ok <- all(sw_t$shapiro_p > 0.05)
+tibble(test = c("Welch t-test", "Wilcoxon rank-sum (non-parametric)"),
+       statistic = c(t_res$statistic, w_res$statistic),
+       df = c(t_res$parameter, NA),
+       p_value = c(fmt_p(t_res$p.value), fmt_p(w_res$p.value))) |>
+  kable(digits = 2, caption = "Table 10. Test 1 results")
+```
+
+Normality per group: `r if (normal_ok) "met" else "not met in at least one group, so the Wilcoxon test is used as a check"`.
+
+**Step 4. Result.** Group means: `r paste(names(t_res$estimate), round(t_res$estimate, 2), collapse = ", ")` years. t = `r round(t_res$statistic, 2)`, df = `r round(t_res$parameter, 1)`, p `r fmt_p(t_res$p.value)`. Effect size Cohen's d = `r round(abs(d_res$Cohens_d), 2)` (above 0.8 = large).
+
+**Step 5. Decision at α = 0.05:** `r decide(if (normal_ok) t_res$p.value else w_res$p.value)`.
+Countries meeting the 90% immunization target live `r round(t_res$estimate[2] - t_res$estimate[1], 1)` years longer on average, and the gap is large (Cohen's d = `r round(abs(d_res$Cohens_d), 2)`).
+
+## Test 2. Three or more groups: life expectancy by region
+
+**Step 1. Hypotheses.**
+H₀: mean life expectancy is the same in all 7 regions ($\mu_1 = \mu_2 = \dots = \mu_7$).
+H₁: at least one region's mean is different.
+
+**Step 2. Test chosen.** One-way ANOVA with Tukey HSD follow-up: one numeric outcome, one grouping factor with 7 levels.
+
+**Step 3. Assumption checks.**
+
+```{r anova-assumptions}
+aov_res  <- aov(life_exp ~ region, data = d19)
+sw_aov   <- shapiro.test(residuals(aov_res))
+lev_res  <- leveneTest(life_exp ~ region, data = d19)
+anova_ok <- sw_aov$p.value > 0.05 & lev_res$`Pr(>F)`[1] > 0.05
+tibble(check = c("Normality of residuals (Shapiro-Wilk)", "Equal variances (Levene)"),
+       statistic = c(sw_aov$statistic, lev_res$`F value`[1]),
+       p_value = c(fmt_p(sw_aov$p.value), fmt_p(lev_res$`Pr(>F)`[1]))) |>
+  kable(digits = 3, caption = "Table 11. ANOVA assumption checks")
+```
+
+Assumptions: `r if (anova_ok) "met" else "not fully met, so the Kruskal-Wallis test is used as a check"`.
+
+```{r anova-test}
+aov_sum <- summary(aov_res)[[1]]
+kw_res  <- kruskal.test(life_exp ~ region, data = d19)
+eta     <- eta_squared(aov_res)
+tibble(test = c("One-way ANOVA", "Kruskal-Wallis (non-parametric)"),
+       statistic = c(aov_sum$`F value`[1], kw_res$statistic),
+       df = c(paste(aov_sum$Df[1], aov_sum$Df[2], sep = ", "), kw_res$parameter),
+       p_value = c(fmt_p(aov_sum$`Pr(>F)`[1]), fmt_p(kw_res$p.value))) |>
+  kable(digits = 2, caption = "Table 12. Test 2 results")
+
+tk <- TukeyHSD(aov_res)$region
+tk_ssa <- tk[grepl("Sub-Saharan", rownames(tk)), "diff"]
+tk |> as.data.frame() |> rownames_to_column("comparison") |>
+  filter(`p adj` < 0.05) |> arrange(desc(abs(diff))) |> head(10) |>
+  kable(digits = 3, caption = "Table 13. Tukey HSD: the 10 largest significant regional differences (years)")
+```
+
+**Step 4. Result.** F(`r aov_sum$Df[1]`, `r aov_sum$Df[2]`) = `r round(aov_sum$"F value"[1], 2)`, p `r fmt_p(aov_sum$"Pr(>F)"[1])`. Effect size η² = `r round(eta$Eta2[1], 2)` (region explains about `r round(eta$Eta2[1] * 100)`% of the differences in life expectancy. Above 0.14 = large).
+
+**Step 5. Decision at α = 0.05:** `r decide(if (anova_ok) aov_sum$"Pr(>F)"[1] else kw_res$p.value)`.
+Region matters. Sub-Saharan Africa trails every other region by `r round(min(abs(tk_ssa)), 1)` to `r round(max(abs(tk_ssa)), 1)` years (Table 13).
+
+## Test 3. Two categorical variables: income group and high life expectancy
+
+**Step 1. Hypotheses.**
+H₀: income group and having above-median life expectancy are independent.
+H₁: they are associated.
+
+**Step 2. Test chosen.** Chi-square test of independence: two categorical variables.
+
+**Step 3. Assumption check (expected counts ≥ 5).**
+
+```{r chisq}
+tab     <- table(d19$income, d19$high_le)
+chi_res <- chisq.test(tab)
+min_exp <- min(chi_res$expected)
+kable(as.data.frame.matrix(tab), caption = "Table 14. Observed counts (countries, 2019)")
+kable(as.data.frame.matrix(chi_res$expected), digits = 1,
+      caption = "Table 15. Expected counts if there were no association")
+fish_res <- if (min_exp < 5) fisher.test(tab, simulate.p.value = TRUE, B = 10000) else NULL
+cv <- cramers_v(tab)
+```
+
+Smallest expected count = `r round(min_exp, 1)`: `r if (min_exp >= 5) "the assumption is met" else "below 5, so Fisher's exact test is used"`.
+
+**Step 4. Result.** χ²(`r chi_res$parameter`) = `r round(chi_res$statistic, 2)`, p `r fmt_p(chi_res$p.value)`. Effect size Cramér's V = `r round(cv$Cramers_v[1], 2)` (above 0.5 = large).
+
+**Step 5. Decision at α = 0.05:** `r decide(if (min_exp >= 5) chi_res$p.value else fish_res$p.value)`.
+Income and long life go together. `r tab["High income", "High"]` of `r sum(tab["High income", ])` high-income countries have above-median life expectancy, against `r tab["Low income", "High"]` of `r sum(tab["Low income", ])` low-income countries.
+
+# Part D. Linear Regression
+
+**Outcome (Y):** life expectancy in years (answers research question 2).
+
+**Train/test split.** Each country has 5 rows (2015-2019). If we split rows at random, the same country would land in both sets and the test would be too easy. So we split **by country**: 70% of countries train the model, the other 30% test it.
+
+```{r split}
+set.seed(2027)
+countries   <- unique(d1$iso3c)
+train_ids   <- sample(countries, size = round(0.7 * length(countries)))
+d1 <- d1 |> mutate(log_gdp = log(gdp_pc), log_health_exp = log(health_exp_pc))
+d4 <- d4 |> mutate(log_gdp = log(gdp_pc), log_health_exp = log(health_exp_pc))
+train <- filter(d1, iso3c %in% train_ids)
+test  <- filter(d1, !iso3c %in% train_ids)
+tibble(set = c("Training", "Test"),
+       countries = c(n_distinct(train$iso3c), n_distinct(test$iso3c)),
+       rows = c(nrow(train), nrow(test))) |>
+  kable(caption = "Table 16. 70/30 split by country")
+```
+
+## Simple regression
+
+```{r simple-reg}
+cors <- sapply(train[, c("log_gdp", "log_health_exp", "fertility", "basic_water",
+                         "doctors_per10k", "dtp3_immun_pct", "urban_pct")],
+               function(x) cor(x, train$life_exp))
+kable(tibble(predictor = names(cors), r_with_life_exp = cors) |> arrange(desc(abs(r_with_life_exp))),
+      digits = 3, caption = "Table 17. Correlation of each predictor with life expectancy (training set)")
+
+m_simple <- lm(life_exp ~ log_gdp, data = train)
+s_simple <- summary(m_simple)
+```
+
+The strongest single predictor is **log GDP per capita**.
+
+$$\widehat{LifeExp} = `r round(coef(m_simple)[1], 2)` + `r round(coef(m_simple)[2], 2)` \times \log(GDP)$$
+
+Slope = `r round(coef(m_simple)[2], 3)`, R² = `r round(s_simple$r.squared, 3)`, p `r fmt_p(s_simple$coefficients[2, 4])`. Because GDP is logged, a **10% rise in GDP per capita** is linked to about **`r round(coef(m_simple)[2] * log(1.1), 2)` more years** of life expectancy.
+
+## Multiple regression
+
+Two candidate models, each with at least one categorical variable and the D2 (WHO) variables:
+
+```{r multi-reg}
+m_a <- lm(life_exp ~ log_health_exp + doctors_per10k + dtp3_immun_pct + basic_water + income,
+          data = train)
+m_b <- lm(life_exp ~ log_health_exp + doctors_per10k + dtp3_immun_pct + basic_water +
+            fertility + region, data = train)
+# Model C drops basic_water from Model B (not significant, VIF above 5)
+m_c <- lm(life_exp ~ log_health_exp + doctors_per10k + dtp3_immun_pct +
+            fertility + region, data = train)
+
+models <- list("Model A" = m_a, "Model B" = m_b, "Model C" = m_c)
+vif_max <- function(m) { v <- vif(m); if (is.matrix(v)) max(v[, "GVIF^(1/(2*Df))"]^2) else max(v) }
+comparison <- tibble(
+  model = c("A: spending + WHO vars + water + income group",
+            "B: spending + WHO vars + water + fertility + region",
+            "C: model B without water"),
+  predictors = sapply(models, function(m) length(coef(m)) - 1),
+  adj_R2  = sapply(models, function(m) summary(m)$adj.r.squared),
+  AIC     = sapply(models, AIC),
+  max_VIF = sapply(models, vif_max))
+kable(comparison, digits = 3,
+      caption = "Table 18. Model comparison (higher adjusted R-squared and lower AIC = better)")
+
+final_name <- names(models)[which.min(comparison$AIC)]
+m_final    <- models[[final_name]]
+```
+
+**`r final_name`** is chosen because it has the lowest AIC (`r round(min(comparison$AIC), 1)`) and an adjusted R-squared of `r round(summary(m_final)$adj.r.squared, 3)`. In Model B, basic water access was not significant and had a VIF above 5 (it overlaps with health spending and fertility), so Model C drops it.
+
+```{r final-coefs}
+broom_tbl <- as.data.frame(summary(m_final)$coefficients) |>
+  rownames_to_column("term") |>
+  rename(estimate = Estimate, std_error = `Std. Error`, t = `t value`, p_value = `Pr(>|t|)`)
+kable(broom_tbl, digits = 3, caption = paste("Table 19.", final_name, "coefficients"))
+```
+
+**Fitted equation** (main numeric terms. The region dummies shift the intercept):
+
+$$\widehat{LifeExp} = `r round(coef(m_final)[1], 2)` `r sgn(coef(m_final)["log_health_exp"])`\,\log(HealthExp) `r sgn(coef(m_final)["doctors_per10k"], 3)`\,Doctors `r sgn(coef(m_final)["dtp3_immun_pct"], 3)`\,DTP3 `r sgn(coef(m_final)["fertility"])`\,Fertility + \text{region effect} + \varepsilon$$
+
+Holding the other factors constant:
+
+Doubling health spending per person links to `r round(coef(m_final)["log_health_exp"] * log(2), 2)` more years of life expectancy.
+
+Ten more doctors per 10,000 people link to `r round(coef(m_final)["doctors_per10k"] * 10, 2)` more years. This effect is weak (p = `r round(broom_tbl$p_value[broom_tbl$term == "doctors_per10k"], 3)`).
+
+A 10-point rise in DTP3 immunization coverage links to `r round(coef(m_final)["dtp3_immun_pct"] * 10, 2)` more years.
+
+One more birth per woman links to `r round(abs(coef(m_final)["fertility"]), 2)` fewer years.
+
+Against East Asia & Pacific, Sub-Saharan Africa sits `r round(abs(coef(m_final)["regionSub-Saharan Africa"]), 2)` years lower and Middle East & N. Africa `r round(coef(m_final)["regionMiddle East & N. Africa"], 2)` years higher, after accounting for the other factors.
+
+The intercept (`r round(coef(m_final)[1], 2)`) has no direct meaning. No country has zero health spending, zero immunization and zero births.
+
+## Test-set and validation (D4) performance
+
+```{r reg-eval}
+rmse <- function(a, p) sqrt(mean((a - p)^2))
+mae  <- function(a, p) mean(abs(a - p))
+pred_test <- predict(m_final, newdata = test)
+pred_d4   <- predict(m_final, newdata = d4)
+perf <- tibble(
+  data = c("Training (D1, 70% of countries)", "Test (D1, other 30%)", "Validation (D4, 2010-2014)"),
+  RMSE = c(rmse(train$life_exp, fitted(m_final)), rmse(test$life_exp, pred_test), rmse(d4$life_exp, pred_d4)),
+  MAE  = c(mae(train$life_exp, fitted(m_final)),  mae(test$life_exp, pred_test),  mae(d4$life_exp, pred_d4)))
+kable(perf, digits = 2, caption = "Table 20. Prediction error in years")
+```
+
+On countries the model never saw, predictions are off by about **`r round(perf$MAE[2], 1)` years** on average (MAE). Applied to the earlier period (D4), RMSE changes from `r round(perf$RMSE[2], 2)` to `r round(perf$RMSE[3], 2)` years (`r sprintf("%+.1f", (perf$RMSE[3] / perf$RMSE[2] - 1) * 100)`%).
+
+# Part E. Model Diagnostics and Ethics
+
+```{r diag-plots, fig.cap="Figure 9. The four standard diagnostic plots of the final model", fig.height=7}
+par(mfrow = c(2, 2))
+plot(m_final)
+par(mfrow = c(1, 1))
+```
+
+```{r diag-tests}
+bp      <- bptest(m_final)
+sw_res  <- shapiro.test(residuals(m_final))
+vifs    <- vif(m_final)
+vif_col <- if (is.matrix(vifs)) vifs[, "GVIF^(1/(2*Df))"]^2 else vifs   # squared so we compare with the usual VIF cut-off of 5
+cooks   <- cooks.distance(m_final)
+n_infl  <- sum(cooks > 4 / nrow(train))
+
+tibble(
+  assumption = c("Linearity", "Normality of residuals", "Equal variance", "Multicollinearity", "Influential points"),
+  check  = c("Residuals vs Fitted plot", "Shapiro-Wilk on residuals", "Breusch-Pagan test",
+             "Largest VIF", "Cook's D > 4/n"),
+  result = c("see plot 1", paste("p", fmt_p(sw_res$p.value)), paste("p", fmt_p(bp$p.value)),
+             round(max(vif_col), 2), paste(n_infl, "of", nrow(train), "rows")),
+  verdict = c("see plot 1 (write your verdict)",
+              if (sw_res$p.value > 0.05) "OK" else "Violated (large n makes this test strict; check Q-Q plot)",
+              if (bp$p.value > 0.05) "OK" else "Violated: use robust standard errors (Table 22)",
+              if (max(vif_col) < 5) "OK (< 5)" else "High: consider dropping a predictor",
+              "Investigate; refit without them below")
+) |> kable(caption = "Table 21. Diagnostic checks")
+```
+
+```{r robust-se}
+# robust standard errors, for when equal variance fails
+robust <- coeftest(m_final, vcov = sandwich::vcovHC(m_final, type = "HC3"))
+as.data.frame(unclass(robust)) |> rownames_to_column("term") |>
+  kable(digits = 3, caption = "Table 22. Final model with robust standard errors")
+```
+
+```{r refit-no-influential}
+m_noinfl <- update(m_final, data = train[cooks <= 4 / nrow(train), ])
+tibble(model = c("With all rows", "Without influential rows"),
+       adj_R2 = c(summary(m_final)$adj.r.squared, summary(m_noinfl)$adj.r.squared),
+       log_health_exp_coef = c(coef(m_final)["log_health_exp"], coef(m_noinfl)["log_health_exp"])) |>
+  kable(digits = 3, caption = "Table 23. Does removing influential points change the result?")
+```
+
+Residuals vs Fitted: the red line stays near zero with a slight curve at the ends. Linearity holds well enough.
+
+Q-Q Residuals: points follow the line in the middle and fall below the line in the left tail. A few countries live much shorter lives than the model predicts.
+
+Scale-Location: the spread shrinks at high fitted values. Variance is unequal, which matches the Breusch-Pagan result. We report robust standard errors in Table 22. With robust errors, doctors per 10,000 becomes significant (p = `r round(robust["doctors_per10k", 4], 3)`).
+
+Residuals vs Leverage: no point crosses the Cook's distance lines. No single row controls the model.
+
+The three largest errors belong to the Central African Republic (2019) and South Sudan (2016 and 2017). Both countries faced armed conflict, and our variables do not measure conflict. Removing the `r n_infl` influential rows raises adjusted R-squared from `r round(summary(m_final)$adj.r.squared, 3)` to `r round(summary(m_noinfl)$adj.r.squared, 3)` and raises the health spending coefficient from `r round(coef(m_final)["log_health_exp"], 2)` to `r round(coef(m_noinfl)["log_health_exp"], 2)`. Every numeric predictor keeps the same direction.
+
+**Ethics.** Our data carry three risks. First, we dropped 24 territories because WHO does not report on them, so the results cover sovereign countries only. Second, we filled gaps in doctor counts with each country's nearest year. Poorer countries have more gaps, so their doctor figures carry more error. Third, national averages hide inequality inside a country. The Philippine average hides gaps between Metro Manila and rural provinces. The DOH should read these results as associations, not causes, and should not cut funding for any single factor based on this model. We recommend pairing the model with provincial data before setting local targets.
+
+
+# Part F. Logistic Regression
+
+**Binary outcome.** `high_life_exp` = 1 if a country's life expectancy is above the D1 median of **`r round(median(d1$life_exp), 2)` years**, 0 otherwise. For the DOH this answers: *which health-system conditions separate long-lived countries from the rest?*
+
+The model uses the same 70/30 country split as Part D.
+
+$$\log\left(\frac{p}{1-p}\right) = \beta_0 + \beta_1 \log(HealthExp) + \beta_2 Doctors + \beta_3 DTP3 + \beta_4 Fertility$$
+
+```{r logit-fit}
+train <- train |> mutate(high_life_exp = factor(high_life_exp, levels = c(0, 1)))
+test  <- test  |> mutate(high_life_exp = factor(high_life_exp, levels = c(0, 1)))
+d4    <- d4    |> mutate(high_life_exp = factor(high_life_exp, levels = c(0, 1)))
+
+m_logit <- glm(high_life_exp ~ log_health_exp + doctors_per10k + dtp3_immun_pct + fertility,
+               family = binomial, data = train)
+
+or_tbl <- exp(cbind(OR = coef(m_logit), confint(m_logit))) |>
+  as.data.frame() |> rownames_to_column("term") |>
+  mutate(p_value = summary(m_logit)$coefficients[, 4])
+kable(or_tbl, digits = 3, caption = "Table 24. Odds ratios with 95% confidence intervals")
+```
+
+Fitted model:
+
+$$\log\left(\frac{p}{1-p}\right) = `r round(coef(m_logit)[1], 2)` `r sgn(coef(m_logit)[2])`\log(HealthExp) `r sgn(coef(m_logit)[3], 3)`\,Doctors `r sgn(coef(m_logit)[4], 3)`\,DTP3 `r sgn(coef(m_logit)[5])`\,Fertility$$
+
+Reading the odds ratios: an OR above 1 raises the odds of high life expectancy, below 1 lowers them. For example, each extra birth per woman multiplies the odds by **`r round(or_tbl$OR[or_tbl$term == "fertility"], 3)`**, and each extra percentage point of DTP3 coverage multiplies them by **`r round(or_tbl$OR[or_tbl$term == "dtp3_immun_pct"], 3)`**.
+
+Each one-unit rise in log health spending multiplies the odds of high life expectancy by `r round(or_tbl$OR[2], 2)`. Doubling health spending multiplies the odds by `r round(or_tbl$OR[2]^log(2), 2)`.
+
+Each extra birth per woman multiplies the odds by `r round(or_tbl$OR[5], 2)`, a `r round((1 - or_tbl$OR[5]) * 100)`% drop.
+
+Each extra point of DTP3 coverage multiplies the odds by `r round(or_tbl$OR[4], 3)`, a `r round((or_tbl$OR[4] - 1) * 100, 1)`% rise per point.
+
+Doctors per 10,000 has an odds ratio of `r round(or_tbl$OR[3], 3)`, and the 95% interval crosses 1. The model finds no clear doctor effect once the other factors enter.
+
+## Classification on the test set
+
+```{r logit-eval}
+prob_test <- predict(m_logit, newdata = test, type = "response")
+pred_test <- factor(if_else(prob_test > 0.5, 1, 0), levels = c(0, 1))
+cm <- confusionMatrix(pred_test, test$high_life_exp, positive = "1")
+
+as.data.frame.matrix(cm$table) |>
+  rownames_to_column("Predicted") |>
+  kable(caption = "Table 25. Confusion matrix on the test set (columns = actual, threshold 0.5)")
+
+prob_d4 <- predict(m_logit, newdata = d4, type = "response")
+cm_d4   <- confusionMatrix(factor(if_else(prob_d4 > 0.5, 1, 0), levels = c(0, 1)),
+                           d4$high_life_exp, positive = "1")
+
+metrics <- tibble(
+  metric = c("Accuracy", "Sensitivity (true high found)", "Specificity (true low found)", "Precision"),
+  test_set = c(cm$overall["Accuracy"], cm$byClass["Sensitivity"],
+               cm$byClass["Specificity"], cm$byClass["Precision"]),
+  D4_2010_2014 = c(cm_d4$overall["Accuracy"], cm_d4$byClass["Sensitivity"],
+                   cm_d4$byClass["Specificity"], cm_d4$byClass["Precision"]))
+kable(metrics, digits = 3, caption = "Table 26. Classification performance")
+```
+
+```{r logit-roc, fig.cap="Figure 10. ROC curve on the test set", fig.height=4.5, fig.width=5}
+roc_obj <- roc(test$high_life_exp, prob_test, quiet = TRUE)
+plot(roc_obj, main = paste0("ROC curve (AUC = ", round(auc(roc_obj), 3), ")"),
+     xlab = "Specificity", ylab = "Sensitivity")
+```
+
+The model classifies **`r round(cm$overall["Accuracy"] * 100, 1)`%** of test-set country-years correctly (AUC = `r round(auc(roc_obj), 3)`).
+
+**Which error costs more?** A false positive costs more for the DOH. A false positive labels a country as high life expectancy when the real figure sits below the median. The country then misses needed support. A false negative only triggers an extra review. The model made `r cm$table["1", "0"]` false positives and `r cm$table["0", "1"]` false negatives on the test set. When screening for support, the DOH should raise the threshold above 0.5 to cut false positives.
+
+# Part G. ANCOVA
+
+**Question (research question 4):** do income groups still differ in life expectancy once we account for how much each country spends on health?
+
+- Outcome: life expectancy (years)
+- Group factor: income group (4 levels)
+- Covariate: log health spending per person
+
+To keep observations independent, ANCOVA uses 2019 only (one row per country).
+
+$$Y_{ij} = \mu + \tau_i + \beta\,(X_{ij} - \bar{X}) + \varepsilon_{ij}$$
+
+where $Y_{ij}$ is the life expectancy of country $j$ in income group $i$, $\tau_i$ the income-group effect, and $X_{ij}$ log health spending.
+
+```{r ancova-slopes}
+d19 <- d19 |> mutate(log_health_exp = log(health_exp_pc))
+m_slopes <- lm(life_exp ~ income * log_health_exp, data = d19)
+slopes_p <- Anova(m_slopes, type = 2)["income:log_health_exp", "Pr(>F)"]
+```
+
+**Step 1. Homogeneity of regression slopes.** Interaction income × log health spending: p = `r round(slopes_p, 3)`. `r if (slopes_p > 0.05) "Not significant, so the slopes are similar and ANCOVA is appropriate." else "Significant, so the slopes differ between groups. Read the ANCOVA results with caution."`
+
+```{r ancova-fit}
+m_ancova <- lm(life_exp ~ log_health_exp + income, data = d19)
+anc <- Anova(m_ancova, type = 2)
+anc |> as.data.frame() |> rownames_to_column("term") |>
+  kable(digits = 3, caption = "Table 27. ANCOVA (Type II sums of squares)")
+```
+
+**Step 2. Raw vs adjusted means.**
+
+```{r ancova-means}
+raw_means <- d19 |> group_by(income) |> summarise(raw_mean = mean(life_exp), n = n())
+adj_means <- emmeans(m_ancova, "income") |> as.data.frame() |>
+  select(income, adjusted_mean = emmean, lower_CL = lower.CL, upper_CL = upper.CL)
+ancova_tbl <- left_join(raw_means, adj_means, by = "income") |>
+  mutate(difference = adjusted_mean - raw_mean)
+kable(ancova_tbl, digits = 2,
+      caption = "Table 28. Raw vs adjusted (estimated marginal) mean life expectancy, 2019")
+
+raw_gap <- diff(range(ancova_tbl$raw_mean))
+adj_gap <- diff(range(ancova_tbl$adjusted_mean))
+```
+
+```{r ancova-plot, fig.cap="Figure 11. Raw vs adjusted mean life expectancy by income group"}
+ancova_tbl |>
+  select(income, Raw = raw_mean, Adjusted = adjusted_mean) |>
+  pivot_longer(-income, names_to = "type", values_to = "mean") |>
+  ggplot(aes(income, mean, fill = type)) +
+  geom_col(position = "dodge") +
+  coord_cartesian(ylim = c(55, 85)) +
+  labs(title = "Income-group gap shrinks after adjusting for health spending",
+       x = "Income group", y = "Mean life expectancy (years)", fill = NULL, caption = src_wb)
+```
+
+The gap between the highest and lowest income group is **`r round(raw_gap, 1)` years** in the raw means and **`r round(adj_gap, 1)` years** after adjusting for health spending. Income group remains `r if (anc["income", "Pr(>F)"] < 0.05) "significant" else "not significant"` (p `r fmt_p(anc["income", "Pr(>F)"])`) after the adjustment.
+
+Without adjustment, high-income countries outlive low-income countries by `r round(raw_gap, 1)` years. After adjusting for health spending, the gap falls to `r round(adj_gap, 1)` years, and income group loses significance (p = `r round(anc["income", "Pr(>F)"], 3)`). Low-income countries gain `r round(ancova_tbl$difference[1], 1)` years after adjustment, and high-income countries lose `r round(abs(ancova_tbl$difference[4]), 1)` years. Health spending accounts for most of the income gap. For the DOH, health spending links to life expectancy more closely than income group does.
+
+# Part H. Time-Series Forecasting
+
+```{r ts-setup, fig.cap="Figure 12. Philippine Health CPI, monthly"}
+cpi_ts <- ts(d3$cpi_health, start = c(2018, 1), frequency = 12)
+autoplot(cpi_ts) +
+  labs(title = "Philippine Health CPI (2018 = 100)", x = "Year", y = "Index", caption = src_psa)
+```
+
+## Decomposition
+
+```{r ts-decompose, fig.cap="Figure 13. Classical decomposition: trend, seasonal and random parts", fig.height=6}
+dec <- decompose(cpi_ts)
+autoplot(dec) + labs(title = "Decomposition of the Health CPI", caption = src_psa)
+season_range <- diff(range(dec$figure))
+```
+
+The trend rises steadily. The seasonal pattern is small: the biggest gap between months is only **`r round(season_range, 2)` index points**, against a rise in trend of about **`r round(diff(range(dec$trend, na.rm = TRUE)), 1)` points**. Trend: the index climbs every year. The yearly average rose from `r round(mean(d3$cpi_health[d3$year == 2018]), 1)` in 2018 to `r round(mean(d3$cpi_health[d3$year == max(d3$year)]), 1)` in `r max(d3$year)`.
+
+Seasonal: prices run highest in `r month.name[which.max(dec$figure)]` and lowest in `r month.name[which.min(dec$figure)]`. The swing stays under `r ceiling(season_range * 10) / 10` index points.
+
+Random: the leftover noise stays within plus or minus `r round(max(abs(dec$random), na.rm = TRUE), 2)` points. The trend drives almost all movement.
+
+## Train/test split and model comparison
+
+```{r ts-models}
+n_obs    <- length(cpi_ts)
+ts_train <- window(cpi_ts, end   = time(cpi_ts)[n_obs - 12])
+ts_test  <- window(cpi_ts, start = time(cpi_ts)[n_obs - 11])
+
+fc_snaive <- snaive(ts_train, h = 12)
+fit_ets   <- ets(ts_train);        fc_ets   <- forecast(fit_ets,   h = 12)
+fit_arima <- auto.arima(ts_train); fc_arima <- forecast(fit_arima, h = 12)
+
+acc <- bind_rows(
+  as_tibble(accuracy(fc_snaive, ts_test)["Test set", c("RMSE", "MAPE"), drop = FALSE]) |> mutate(model = "Seasonal naive (baseline)"),
+  as_tibble(accuracy(fc_ets,    ts_test)["Test set", c("RMSE", "MAPE"), drop = FALSE]) |> mutate(model = fit_ets$method),
+  as_tibble(accuracy(fc_arima,  ts_test)["Test set", c("RMSE", "MAPE"), drop = FALSE]) |> mutate(model = as.character(fit_arima))
+) |> select(model, RMSE, MAPE)
+kable(acc, digits = 3, caption = "Table 29. Accuracy on the last 12 months (test set)")
+
+best_i    <- which.min(acc$RMSE)
+best_name <- acc$model[best_i]
+```
+
+```{r ts-test-plot, fig.cap="Figure 14. Forecasts vs actual values in the test period"}
+autoplot(window(cpi_ts, start = c(2023, 1))) +
+  autolayer(fc_snaive$mean, series = "Seasonal naive") +
+  autolayer(fc_ets$mean,    series = "ETS") +
+  autolayer(fc_arima$mean,  series = "ARIMA") +
+  labs(title = "How each model did on the last 12 months", x = "Year",
+       y = "Health CPI (2018 = 100)", colour = "Model", caption = src_psa)
+```
+
+**Best model: `r best_name`** (lowest test RMSE, `r round(acc$RMSE[best_i], 3)`, MAPE `r round(acc$MAPE[best_i], 2)`%).
+
+## Residual check
+
+```{r ts-residuals, fig.cap="Figure 15. Residual diagnostics of the best model", results="hide"}
+best_fit <- list(fc_snaive, fit_ets, fit_arima)[[best_i]]
+lb <- checkresiduals(best_fit, plot = TRUE)
+```
+
+Ljung-Box test: Q* = `r round(lb$statistic, 2)`, df = `r lb$parameter`, p `r fmt_p(lb$p.value)`: `r if (lb$p.value > 0.05) "no leftover pattern in the residuals, so the model has captured the structure of the series." else "some pattern remains in the residuals, so the intervals may be too narrow."`
+
+## 12-month forecast
+
+```{r ts-forecast, fig.cap="Figure 16. 12-month forecast of the Philippine Health CPI with 80% and 95% intervals"}
+final_fit <- switch(best_i,
+                    NULL,
+                    ets(cpi_ts, model = fit_ets),          # same ETS model, refit on all 107 months
+                    Arima(cpi_ts, model = fit_arima))     # same ARIMA orders, refit on all 107 months
+fc_final <- if (best_i == 1) snaive(cpi_ts, h = 12) else forecast(final_fit, h = 12, level = c(80, 95))
+
+autoplot(fc_final) +
+  labs(title = paste("Health CPI forecast,", best_name),
+       x = "Year", y = "Health CPI (2018 = 100)", caption = src_psa)
+
+fc_tbl <- tibble(
+  month = format(seq(max(d3$date) + months(1), by = "month", length.out = 12), "%b %Y"),
+  forecast = as.numeric(fc_final$mean),
+  lo80 = as.numeric(fc_final$lower[, 1]), hi80 = as.numeric(fc_final$upper[, 1]),
+  lo95 = as.numeric(fc_final$lower[, 2]), hi95 = as.numeric(fc_final$upper[, 2]))
+kable(fc_tbl, digits = 2, caption = "Table 30. Forecast table")
+```
+
+By **`r last(fc_tbl$month)`** the Health CPI is forecast at **`r round(last(fc_tbl$forecast), 1)`**, up **`r round((last(fc_tbl$forecast) / last(d3$cpi_health) - 1) * 100, 1)`%** from `r format(max(d3$date), "%b %Y")`. The 95% interval runs from `r round(last(fc_tbl$lo95), 1)` to `r round(last(fc_tbl$hi95), 1)`, a band **`r round(last(fc_tbl$hi95) - last(fc_tbl$lo95), 1)` points** wide.
+
+The DOH should plan for health prices about `r round((last(fc_tbl$forecast) / last(d3$cpi_health) - 1) * 100, 1)`% higher by `r last(fc_tbl$month)`. A health program costing PHP 100 million today would cost about PHP `r round(100 * last(fc_tbl$forecast) / last(d3$cpi_health), 1)` million at forecast prices. The 95% band spans `r round(last(fc_tbl$hi95) - last(fc_tbl$lo95), 1)` index points. The Ljung-Box test found leftover patterns in the residuals, so the real band is likely wider. To stay safe, the DOH should budget toward the upper 95% bound, which puts the same program at PHP `r round(100 * last(fc_tbl$hi95) / last(d3$cpi_health), 1)` million.
+
+```{r save-results}
+# save the results so the dashboard skips refitting the models
+dir.create("data/processed/results", showWarnings = FALSE)
+saveRDS(list(m_final = m_final, m_logit = m_logit, perf = perf, comparison = comparison,
+             or_tbl = or_tbl, cm = cm$table, metrics = metrics, auc = as.numeric(auc(roc_obj)),
+             ancova_tbl = ancova_tbl, acc = acc, best_name = best_name, fc_tbl = fc_tbl,
+             fc_final = fc_final, le_median = median(d1$life_exp)),
+        "data/processed/results/model_results.rds")
+```
+
+
+# Part I. Recommendations and Limitations
+
+## Summary of results
+
+```{r summary-table}
+tibble(
+  `Research question` = c(
+    "1. Does life expectancy differ across income groups and regions?",
+    "2. Which factors best predict life expectancy?",
+    "3. Can we classify countries as high or low life expectancy?",
+    "4. Do income gaps remain after controlling for health spending?",
+    "5. How will the Philippine Health CPI move in the next 12 months?"),
+  Method = c("Welch t-test, ANOVA, chi-square (Part C)",
+             "Multiple linear regression (Parts D and E)",
+             "Logistic regression (Part F)",
+             "ANCOVA (Part G)",
+             "ETS, ARIMA and seasonal naive forecasts (Part H)"),
+  `Key result` = c(
+    paste0("Region explains ", round(eta$Eta2[1] * 100), "% of variation. Cramer's V = ", round(cv$Cramers_v[1], 2)),
+    paste0("Adj. R-squared = ", round(summary(m_final)$adj.r.squared, 2), ". Test MAE = ", round(perf$MAE[2], 1), " years"),
+    paste0("Accuracy = ", round(cm$overall["Accuracy"] * 100, 1), "%. AUC = ", round(auc(roc_obj), 3)),
+    paste0("Gap falls from ", round(raw_gap, 1), " to ", round(adj_gap, 1), " years"),
+    paste0(round(last(fc_tbl$forecast), 1), " by ", last(fc_tbl$month), " (+",
+           round((last(fc_tbl$forecast) / last(d3$cpi_health) - 1) * 100, 1), "%)")),
+  Meaning = c("Where a country sits and how rich it is both matter for life expectancy.",
+              "Health spending, immunization and fertility carry the strongest links.",
+              "Four health indicators sort countries correctly 9 times out of 10.",
+              "Health spending accounts for most of the income gap.",
+              "Health prices keep rising at about 3% a year.")
+) |>
+  kable(caption = "Table 31. Summary of findings")
+```
+
+## Recommendations
+
+1. Protect health spending. Doubling health spending per person links to `r round(coef(m_final)["log_health_exp"] * log(2), 2)` more years of life expectancy (Part D), and health spending accounts for most of the income gap (Part G).
+2. Push DTP3 immunization coverage above 90% in every province. Countries above the target live `r round(t_res$estimate[2] - t_res$estimate[1], 1)` years longer (Part C), and each 10-point rise in coverage links to `r round(coef(m_final)["dtp3_immun_pct"] * 10, 2)` more years (Part D).
+3. Fund family planning programs. Each extra birth per woman links to `r round(abs(coef(m_final)["fertility"]), 2)` fewer years of life expectancy (Part D) and cuts the odds of high life expectancy by `r round((1 - or_tbl$OR[5]) * 100)`% (Part F).
+4. Budget for health prices `r round((last(fc_tbl$forecast) / last(d3$cpi_health) - 1) * 100, 1)`% higher by `r last(fc_tbl$month)`, and plan up to the 95% upper bound of `r round(last(fc_tbl$hi95), 1)` (Part H).
+
+## Limitations
+
+Data quality: we filled gaps in doctor and immunization data. WHO data cover sovereign countries only, so 24 territories dropped out.
+
+Sample: the tests and the ANCOVA use 2019 only (193 countries). The regression and logistic models use five years per country, so rows from one country are not fully independent.
+
+Causation: all results show association. Health spending and long lives both rise with wealth, and our models do not separate cause from effect.
+
+Forecast: the ETS model leaves patterns in the residuals (Ljung-Box p < 0.001). The 95% band likely understates the real uncertainty.
+
+Scope: country averages hide differences inside the Philippines.
+
+## Future work
+
+Add provincial data from the PSA and DOH, such as regional life expectancy and immunization coverage, to test the findings inside the Philippines. Fit mixed-effects models for the country-year structure, and test ARIMA models with outside predictors, such as the general CPI, for the forecast.
+
+# References
+
+## Datasets
+
+Philippine Statistics Authority. (2026). *Consumer price index for all income households by commodity group (2018=100): January 2018 - November 2026* [Data set]. OpenSTAT. Retrieved December 12, 2026, from https://openstat.psa.gov.ph
+
+World Bank. (2026). *World development indicators* [Data set]. Retrieved December 12, 2026, from https://data.worldbank.org
+
+World Health Organization. (2026). *Medical doctors (per 10 000 population)* [Data set]. Global Health Observatory. Retrieved December 12, 2026, from https://ghoapi.azureedge.net/api/HWF_0001
+
+World Health Organization. (2026). *Diphtheria tetanus toxoid and pertussis (DTP3) immunization coverage among 1-year-olds (%)* [Data set]. Global Health Observatory. Retrieved December 12, 2026, from https://ghoapi.azureedge.net/api/WHS4_100
+
+## R and packages
+
+```{r references, results="asis"}
+pkgs <- c("base", "tidyverse", "janitor", "knitr", "rmarkdown", "car", "lmtest", "sandwich",
+          "effectsize", "emmeans", "caret", "pROC", "forecast", "WDI", "jsonlite", "httr")
+for (p in pkgs) {
+  if (p != "base" && !requireNamespace(p, quietly = TRUE)) next
+  ref <- format(citation(p)[1], style = "text")
+  cat(ref, "\n\n")
+}
+```
+
+# Appendix
+
+## AI use statement
+
+We used Claude, an AI assistant by Anthropic, to plan the project, write and debug the R code, and draft the slides. We wrote the interpretations, recommendations and executive summary ourselves. All four members reviewed every result and checked the numbers against the output.
+
+## Session info
+
+```{r session-info}
+sessionInfo()
+```

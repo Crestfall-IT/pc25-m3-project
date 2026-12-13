@@ -1,0 +1,16 @@
+dataset,step,rows_before,rows_after,reason
+D2 doctors,"Keep countries only, remove duplicates",3693,3682,"The WHO file also holds regional, income-group and global totals"
+D2 immunization,"Keep countries only, remove duplicates",5337,5051,"The WHO file also holds regional, income-group and global totals"
+D1 (2015-2019),Remove aggregates,1330,1085,"Rows like 'World' or 'Low income' are group totals, not countries"
+D1 (2015-2019),"Select variables, remove duplicates",1085,1085,Drop unused columns such as capital and longitude. No exact duplicates found
+D1 (2015-2019),Left join WHO doctors and immunization,1085,1085,"Key is iso3c and year. Row count stays the same, so the key is unique"
+D1 (2015-2019),Drop territories with no WHO data,1085,965,"WHO reports on member states only, so these places never join"
+D1 (2015-2019),Drop rows with missing life expectancy,965,965,We never fill in the outcome variable
+D1 (2015-2019),Impute remaining NAs,965,965,"Same country nearest year for WHO data, then income-group median"
+D4 (2010-2014),Remove aggregates,1330,1085,"Rows like 'World' or 'Low income' are group totals, not countries"
+D4 (2010-2014),"Select variables, remove duplicates",1085,1085,Drop unused columns such as capital and longitude. No exact duplicates found
+D4 (2010-2014),Left join WHO doctors and immunization,1085,1085,"Key is iso3c and year. Row count stays the same, so the key is unique"
+D4 (2010-2014),Drop territories with no WHO data,1085,965,"WHO reports on member states only, so these places never join"
+D4 (2010-2014),Drop rows with missing life expectancy,965,965,We never fill in the outcome variable
+D4 (2010-2014),Impute remaining NAs,965,965,"Same country nearest year for WHO data, then income-group median"
+D3 Health CPI,"Create date, check for missing months",107,107,Part H needs a complete monthly series

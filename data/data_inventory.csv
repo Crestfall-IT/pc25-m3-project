@@ -1,0 +1,6 @@
+id,name,publisher,url,date_accessed,rows,cols,unit_of_observation,join_key,role,license
+D1,World Development Indicators 2015-2019 (life expectancy; GDP; health spending; urbanization; water; fertility),World Bank,https://data.worldbank.org (via R package WDI),2026-12-12,1330,18,country-year,iso3c+year,Primary,CC BY 4.0
+D2a,Medical doctors per 10000 population (HWF_0001),World Health Organization - Global Health Observatory,https://ghoapi.azureedge.net/api/HWF_0001,2026-12-12,3693,25,country-year,iso3c+year,Supplementary,WHO terms of use (non-commercial/educational use permitted)
+D2b,DTP3 immunization coverage among 1-year-olds % (WHS4_100),World Health Organization - Global Health Observatory,https://ghoapi.azureedge.net/api/WHS4_100,2026-12-12,5337,25,country-year,iso3c+year,Supplementary,WHO terms of use (non-commercial/educational use permitted)
+D3,Consumer Price Index for All Income Households - 06 Health - Philippines (2018=100) Jan 2018-Nov 2026,Philippine Statistics Authority,https://openstat.psa.gov.ph/PXWeb/api/v1/en/DB/2M/PI/CPI/2018NEW/0012M4ACP22.px,2026-12-12,107,3,month,none (time series),Time series,PSA OpenSTAT open data
+D4,World Development Indicators 2010-2014 (same indicators as D1),World Bank,https://data.worldbank.org (via R package WDI),2026-12-12,1330,18,country-year,iso3c+year,Validation,CC BY 4.0
