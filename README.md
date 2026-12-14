@@ -6,6 +6,7 @@ Sector: Health. Decision-maker: Department of Health (DOH), Philippines.
 ## Members
 
 - Yuan Gabriel Cano
+- Lorane Ann R. Alvarez
 - Mhike Ic Dela Cruz
 - Rossel Garlit
 
